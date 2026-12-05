@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: stable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable + clippy + rustfmt + bare-metal targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: riscv32imc-unknown-none-elf, thumbv6m-none-eabi
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: |
+          cargo fmt -- --check
+      - name: cargo clippy
+        run: |
+          for features in "" defmt; do
+            cargo clippy --tests ${features:+--features $features} -- -D warnings
+            for target in riscv32imc-unknown-none-elf thumbv6m-none-eabi; do
+              cargo clippy --target $target ${features:+--features $features} -- -D warnings
+            done
+          done
+      - name: cargo test
+        run: cargo test
+      - name: cargo doc (warnings and missing docs denied)
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings -W missing_docs
+      - name: cargo package
+        run: |
+          cargo package
+          list=$(cargo package --list)
+          echo "$list"
+          for f in LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md; do
+            echo "$list" | grep -qx "$f" || { echo "the package is missing $f"; exit 1; }
+          done
+
+  msrv:
+    name: rust 1.92 (rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@1.92
+        with:
+          targets: riscv32imc-unknown-none-elf, thumbv6m-none-eabi
+      - name: test and build on rust-version
+        run: |
+          cargo --version
+          cargo test
+          for target in riscv32imc-unknown-none-elf thumbv6m-none-eabi; do
+            cargo build --target $target
+          done
+
+  miri:
+    name: miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (nightly + miri)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo miri test
+        run: cargo miri test
