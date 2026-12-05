@@ -19,6 +19,12 @@
 //! is `unsafe`, because the DMA channel writes the storage and the compiler
 //! does not see those writes.
 //!
+//! [`WriteCount`] keeps a running count of the elements that DMA has written.
+//! [`Reader`] keeps the running position of a reader that reads the ring as a
+//! stream. It finds an overrun, gives two ways to recover from it and
+//! consumes the elements it reads. A reader that keeps several positions in
+//! one ring, or one that does not track laps, uses [`Ring`] alone.
+//!
 //! The module does no synchronization. One context owns the view, and the
 //! caller supplies the DMA write position. A ring length that is not a power
 //! of two fails the build:
@@ -36,6 +42,7 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
 
+pub mod reader;
 #[cfg(test)]
 mod tests;
 
@@ -221,7 +228,19 @@ impl<A: RingArray> Ring<A> {
     #[inline(always)]
     pub fn array<const K: usize>(self, pos: usize) -> [A::Item; K] {
         let () = Cap::<K>::OK;
-        core::array::from_fn(|i| self.at(pos.wrapping_add(i)))
+        // `core::array::from_fn` can stay an outlined call inside a large
+        // function, even at opt-level 3. The chain is always inline.
+        let mut out = [self.at(pos); K];
+        if K > 1 {
+            out[1] = self.at(pos.wrapping_add(1));
+        }
+        if K > 2 {
+            out[2] = self.at(pos.wrapping_add(2));
+        }
+        if K > 3 {
+            out[3] = self.at(pos.wrapping_add(3));
+        }
+        out
     }
 
     /// Returns the `len` elements from `pos` as a region.
@@ -272,7 +291,10 @@ impl<A: RingArray> Ring<A> {
 ///
 /// The count is a `u32` and wraps. [`update`](WriteCount::update) folds the
 /// hardware write index into it. The count is correct while less than one
-/// full ring is written between two updates.
+/// full ring is written between two updates. The index moves modulo the ring
+/// length. Thus `update` cannot see a full lap between two calls, and the
+/// count misses that lap. The caller updates the count at least once in the
+/// time DMA takes to write one ring.
 pub struct WriteCount<A: RingArray> {
     index: usize,
     count: u32,
@@ -314,6 +336,150 @@ impl<A: RingArray> WriteCount<A> {
 impl<A: RingArray> Default for WriteCount<A> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The read position of one reader of a ring of type `A`.
+///
+/// The position is a running `u32` count of the elements read. It is on the
+/// same count as a [`WriteCount`] and wraps the same way. The reader keeps no
+/// view, no write count and no fence. Each method that needs the write count
+/// takes it as `written`, so one write count serves several readers. The
+/// caller gets `written` from [`WriteCount::update`], or from an `Acquire`
+/// load when a CPU writer keeps the count. Each one includes the fence.
+///
+/// The reader is one full ring or more behind the writer when
+/// `written - pos >= LEN`. At exactly `LEN`, the oldest unread element is the
+/// next element that the writer overwrites. The contract of
+/// [`Ring::from_ptr`] does not allow a read of an element while the writer
+/// writes it. [`unread`](Reader::unread) and [`take`](Reader::take) then
+/// return [`reader::Error::Overrun`]. The caller recovers with one of two
+/// methods:
+///
+/// - [`skip_laps`](Reader::skip_laps) drops whole laps and keeps the ring
+///   index. A frame boundary that the reader found in the ring stays valid.
+/// - [`keep_newest`](Reader::keep_newest) moves the reader to the newest
+///   `LEN - 1` elements.
+///
+/// The ring length is at most `2^31`. A larger ring fails the build.
+pub struct Reader<A: RingArray> {
+    pos: u32,
+    _a: PhantomData<fn(A)>,
+}
+
+impl<A: RingArray> Reader<A> {
+    const SHIFT: u32 = {
+        let _ = A::MASK;
+        assert!(
+            A::LEN as u64 <= 1 << 31,
+            "a ring that a Reader reads holds at most 2^31 elements"
+        );
+        A::LEN.trailing_zeros()
+    };
+
+    /// Returns a reader at position `pos`.
+    pub const fn new(pos: u32) -> Self {
+        let _ = Self::SHIFT;
+        Self {
+            pos,
+            _a: PhantomData,
+        }
+    }
+
+    /// Returns the position of the next element to read.
+    #[inline(always)]
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    /// Moves the reader to `pos`, forward or back.
+    #[inline(always)]
+    pub fn set_pos(&mut self, pos: u32) {
+        self.pos = pos;
+    }
+
+    /// Moves the reader `n` elements forward.
+    ///
+    /// A parser that reads in place through [`Ring::at`], [`Ring::array`] or
+    /// [`Ring::region_unchecked`] at [`pos`](Reader::pos) calls `advance`
+    /// when it has read a whole frame. A partial frame stays unread.
+    #[inline(always)]
+    pub fn advance(&mut self, n: u32) {
+        self.pos = self.pos.wrapping_add(n);
+    }
+
+    /// Returns the number of unread elements up to `written`. The reader
+    /// does not move.
+    ///
+    /// The result is below the ring length. The method sees an overrun only
+    /// when the write count is correct. A write count that misses a lap (see
+    /// [`WriteCount`]) hides the overrun.
+    ///
+    /// # Errors
+    ///
+    /// [`reader::Error::Overrun`] when the reader is one full ring or more
+    /// behind `written`.
+    #[inline(always)]
+    pub fn unread(&self, written: u32) -> Result<u32, reader::Error> {
+        let n = written.wrapping_sub(self.pos);
+        if n >> Self::SHIFT == 0 {
+            Ok(n)
+        } else {
+            cold_path();
+            Err(reader::Error::Overrun)
+        }
+    }
+
+    /// Drops the whole laps that the reader is behind `written` and returns
+    /// their number.
+    ///
+    /// The reader keeps its ring index. After the call, fewer than `LEN`
+    /// elements are unread. The method returns 0 and does not move the
+    /// reader when it is less than one full ring behind.
+    #[inline(always)]
+    pub fn skip_laps(&mut self, written: u32) -> u32 {
+        let n = written.wrapping_sub(self.pos);
+        self.pos = self.pos.wrapping_add(n & !(A::MASK as u32));
+        n >> Self::SHIFT
+    }
+
+    /// On an overrun, moves the reader to the oldest of the newest `LEN - 1`
+    /// elements up to `written` and returns the number of elements dropped.
+    ///
+    /// The method returns 0 and does not move the reader when it is less
+    /// than one full ring behind.
+    #[inline(always)]
+    pub fn keep_newest(&mut self, written: u32) -> u32 {
+        let n = written.wrapping_sub(self.pos);
+        if n >> Self::SHIFT == 0 {
+            0
+        } else {
+            cold_path();
+            self.pos = written.wrapping_sub(A::MASK as u32);
+            n - A::MASK as u32
+        }
+    }
+
+    /// Returns at most `max` unread elements up to `written` as a region of
+    /// `ring`, and moves the reader past them.
+    ///
+    /// # Errors
+    ///
+    /// [`reader::Error::Overrun`] when the reader is one full ring or more
+    /// behind `written`. The reader does not move.
+    #[inline(always)]
+    pub fn take(
+        &mut self,
+        ring: Ring<A>,
+        written: u32,
+        max: usize,
+    ) -> Result<Region<'static, A::Item>, reader::Error> {
+        let n = self.unread(written)? as usize;
+        let n = if max < n { max } else { n };
+        // SAFETY: `unread` gives a count below the ring length.
+        let r = unsafe { ring.region_unchecked(self.pos as usize, n) };
+        self.pos = self.pos.wrapping_add(n as u32);
+        Ok(r)
     }
 }
 

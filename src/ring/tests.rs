@@ -363,3 +363,107 @@ fn views_are_one_pointer_and_four_words() {
     );
     assert_eq!(size_of::<Result<u16, Error>>(), size_of::<Option<u16>>());
 }
+
+#[test]
+fn array_of_three_reads_modulo_the_ring() {
+    let (ring, r) = ring8();
+    for pos in 0..2 * N {
+        let three: [u8; 3] = core::array::from_fn(|k| r[(pos + k) % N]);
+        assert_eq!(ring.array::<3>(pos), three);
+    }
+}
+
+#[test]
+fn unread_is_an_overrun_at_one_ring() {
+    let r = Reader::<R8>::new(5);
+    assert_eq!(r.unread(5), Ok(0));
+    assert_eq!(r.unread(12), Ok(7));
+    assert_eq!(r.unread(13), Err(reader::Error::Overrun));
+    assert_eq!(r.unread(5 + 8 * 3 + 1), Err(reader::Error::Overrun));
+    assert_eq!(r.unread(4), Err(reader::Error::Overrun));
+}
+
+#[test]
+fn unread_spans_the_u32_wrap() {
+    let r = Reader::<R8>::new(u32::MAX - 2);
+    assert_eq!(r.unread(4), Ok(7));
+    assert_eq!(r.unread(5), Err(reader::Error::Overrun));
+}
+
+#[test]
+fn a_ring_of_one_is_overrun_by_one_write() {
+    let r = Reader::<[u8; 1]>::new(9);
+    assert_eq!(r.unread(9), Ok(0));
+    assert_eq!(r.unread(10), Err(reader::Error::Overrun));
+}
+
+#[test]
+fn set_pos_and_advance_move_the_reader() {
+    let mut r = Reader::<R8>::new(0);
+    r.advance(5);
+    assert_eq!(r.pos(), 5);
+    r.set_pos(2);
+    assert_eq!(r.pos(), 2);
+    r.set_pos(u32::MAX);
+    r.advance(3);
+    assert_eq!(r.pos(), 2);
+}
+
+#[test]
+fn skip_laps_keeps_the_ring_index() {
+    let mut r = Reader::<R8>::new(3);
+    assert_eq!(r.skip_laps(3 + 8 * 2 + 5), 2);
+    assert_eq!(r.pos(), 3 + 16);
+    assert_eq!(r.unread(3 + 8 * 2 + 5), Ok(5));
+    assert_eq!(r.skip_laps(24), 0);
+    assert_eq!(r.pos(), 19);
+    assert_eq!(r.skip_laps(27), 1);
+    assert_eq!(r.pos(), 27);
+    assert_eq!(r.unread(27), Ok(0));
+}
+
+#[test]
+fn keep_newest_leaves_one_short_of_a_ring() {
+    let mut r = Reader::<R8>::new(0);
+    assert_eq!(r.keep_newest(7), 0);
+    assert_eq!(r.pos(), 0);
+    assert_eq!(r.keep_newest(8), 1);
+    assert_eq!(r.pos(), 1);
+    assert_eq!(r.unread(8), Ok(7));
+    assert_eq!(r.keep_newest(100), 100 - 7 - 1);
+    assert_eq!(r.unread(100), Ok(7));
+
+    let mut r = Reader::<R8>::new(u32::MAX - 1);
+    assert_eq!(r.keep_newest(10), 12 - 7);
+    assert_eq!(r.pos(), 3);
+}
+
+#[test]
+fn take_consumes_and_wraps() {
+    let ring = ring8().0;
+    let mut r = Reader::<R8>::new(6);
+    let g = r.take(ring, 11, 4).unwrap();
+    assert_eq!(g.len(), 4);
+    assert_eq!(g, Region::from(&[16u8, 17, 10, 11][..]));
+    assert_eq!(r.pos(), 10);
+    assert_eq!(r.take(ring, 11, 4).unwrap().len(), 1);
+    assert_eq!(r.take(ring, 11, 4).unwrap().len(), 0);
+    assert_eq!(r.take(ring, 11 + 8, 4).unwrap_err(), reader::Error::Overrun);
+    assert_eq!(r.pos(), 11, "a failed take consumes nothing");
+    let g = r.take(ring, 11 + 7, usize::MAX).unwrap();
+    assert_eq!(g.iter().collect::<Vec<_>>(), model(ring8().1, 11, 7));
+    assert_eq!(r.pos(), 18);
+}
+
+#[test]
+fn reader_error_displays_a_message() {
+    assert_eq!(
+        format!("{}", reader::Error::Overrun),
+        "the writer lapped the reader"
+    );
+}
+
+#[test]
+fn a_reader_is_one_u32() {
+    assert_eq!(core::mem::size_of::<Reader<[u16; 1024]>>(), 4);
+}

@@ -11,6 +11,7 @@ When a UART or an ADC receives through DMA in circular mode, the data wraps the 
 ## Highlights
 
 - `ring` reads a DMA receive buffer in place, element by element, field by field, or as one or two slices.
+- `ring::Reader` keeps the read position of a stream, finds an overrun and gives two ways to recover from it.
 - `queue` hands out read grants that never wrap the storage end, so one read grant is one DMA transfer.
 - The buffers do not allocate and use no atomics or critical sections. One context owns each buffer through `&mut`.
 - No call in the API can panic.
@@ -24,10 +25,10 @@ Add it to `Cargo.toml`:
 dma-buffers = "0.1"
 ```
 
-To read a receive ring, make a view of the `static mut` array that the DMA channel writes in circular mode. Its length must be a power of two. Read the DMA write position. Pass it through `observe`. `observe` is a compiler fence that keeps the reads of the ring after it. Then read the elements from the last read position up to the write position:
+To read a receive ring as a stream, make a view of the `static mut` array that the DMA channel writes in circular mode. Its length must be a power of two. Keep a `WriteCount` and a `Reader` for the ring. Read the DMA write index. Fold it into the count with `update`. `update` is also a compiler fence that keeps the reads of the ring after it. Then take the unread elements from the reader:
 
 ```rust
-use dma_buffers::ring::Ring;
+use dma_buffers::ring::{Reader, Ring, WriteCount};
 
 type Rx = [u8; 256];
 
@@ -39,21 +40,31 @@ fn dma_write_index() -> usize {
     0
 }
 
-// Hands every byte written since the last call to `handle`.
-fn poll(ring: Ring<Rx>, read: &mut usize, handle: impl FnMut(u8)) {
-    let write = ring.observe(dma_write_index());
-    let new = Ring::<Rx>::dist(*read, write);
-    ring.region(*read, new).iter().for_each(handle);
-    *read = write;
+// Hands every byte written since the last call to `handle`. Returns the
+// number of bytes lost to an overrun.
+fn poll(
+    ring: Ring<Rx>,
+    count: &mut WriteCount<Rx>,
+    reader: &mut Reader<Rx>,
+    handle: impl FnMut(u8),
+) -> u32 {
+    let written = count.update(dma_write_index());
+    let lost = reader.keep_newest(written);
+    if let Ok(new) = reader.take(ring, written, usize::MAX) {
+        new.iter().for_each(handle);
+    }
+    lost
 }
 
 // SAFETY: only the DMA channel writes `RX`, and it does not overwrite bytes
 // while `poll` reads them.
 let ring = unsafe { Ring::from_ptr(&raw const RX) };
-let mut read = 0;
-poll(ring, &mut read, |byte| {
+let mut count = WriteCount::new();
+let mut reader = Reader::new(0);
+let lost = poll(ring, &mut count, &mut reader, |byte| {
     let _ = byte;
 });
+assert_eq!(lost, 0);
 ```
 
 To send through a queue, make the queue over a `static mut` array. Reserve room for a record. Write the record and commit it. Take a read grant and point the DMA channel at its bytes. Release the queue when the transfer is done:
@@ -94,7 +105,7 @@ queue.release();
 
 | Feature | What it turns on | Default |
 |---|---|---|
-| `defmt` | `defmt::Format` for `ring::Error`, `queue::Error` and `queue::GrantR`. | off |
+| `defmt` | `defmt::Format` for `ring::Error`, `ring::reader::Error`, `queue::Error` and `queue::GrantR`. | off |
 
 ## Using it well
 
@@ -108,11 +119,20 @@ The storage of a `Ring` or a `Queue` is `'static`, because a DMA transfer can ou
 
 ### Positions and the DMA write position
 
-A ring position is a wrapping integer, and its low bits are the index in the ring. Any width works, from a `u16` index to a running `u32` count. The caller reads the DMA write position from the hardware and passes it through `Ring::observe` at once. `observe` is a compiler fence and emits no instruction. It keeps the reads of the ring after the read of the position. `Ring::dist` gives the number of elements between two positions, modulo the ring length, so it cannot see a full lap.
+A ring position is a wrapping integer, and its low bits are the index in the ring. Any width works, from a `u16` index to a running `u32` count. The caller reads the DMA write position from the hardware and passes it through `Ring::observe` or `WriteCount::update` at once. Each one includes a compiler fence, and the fence emits no instruction. The fence keeps the reads of the ring after the read of the position. `Ring::dist` gives the number of elements between two positions, modulo the ring length, so it cannot see a full lap.
 
-### Overruns
+A parser that keeps several positions in one ring, or one that does not track laps, keeps its own positions and reads through `Ring` alone. It passes the write position through `observe`.
 
-The contract of `Ring::from_ptr` says that the DMA channel does not overwrite elements while the CPU reads them. A reader that falls one full ring behind loses its oldest elements. To find out, keep a `WriteCount`. Its `update` folds the DMA write index into a running `u32` count. After an overrun, `Ring::laps` of the unread count is 1 or more. The count is correct while less than one full ring is written between two updates.
+### Readers and overruns
+
+The contract of `Ring::from_ptr` says that the DMA channel does not overwrite elements while the CPU reads them. A reader that falls one full ring behind loses its oldest elements. `WriteCount` keeps a running `u32` count of the elements written. Its `update` folds the DMA write index into the count. The count is correct while less than one full ring is written between two updates. Therefore the caller updates it at least once in the time DMA takes to write one ring.
+
+`Reader` keeps the read position of a stream. The position is on the same running count as the `WriteCount`. One `WriteCount` can serve several readers. The reader is overrun when the unread count reaches the ring length. At that count the oldest unread element is the next element that DMA overwrites. `unread` and `take` then return `Err(reader::Error::Overrun)`. The caller recovers in one of two ways:
+
+- `skip_laps` drops whole laps and keeps the ring index. A frame boundary that a parser found in the ring stays valid.
+- `keep_newest` moves the reader to the newest elements, one fewer than the ring length.
+
+`take` returns the unread elements as a `Region` and moves the reader past them. A parser that reads in place reads through `Ring::at`, `Ring::array` or `Ring::region_unchecked` at the reader position, `Reader::pos`. It calls `advance` when it has read a whole frame. A partial frame stays unread.
 
 ### Regions
 
