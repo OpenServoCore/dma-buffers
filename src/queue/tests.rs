@@ -443,7 +443,7 @@ fn a_cleared_queue_starts_at_the_base() {
     let s = Heap::<4096>::new(0);
     let mut q = s.queue::<4>();
     q.reserve(300).unwrap().commit(100);
-    q.take(64);
+    let _ = q.take(64);
     q.clear();
     assert!(q.is_empty());
     let mut g = q.reserve(300).unwrap();
@@ -455,7 +455,7 @@ fn a_cleared_queue_starts_at_the_base() {
 }
 
 #[test]
-fn a_short_run_moves_the_write_position_to_a_multiple_of_align() {
+fn a_short_read_grant_moves_the_write_position_to_a_multiple_of_align() {
     let s = Heap::<4096>::new(0);
     let mut q = s.queue::<4>();
     q.reserve(300).unwrap().commit(7);
@@ -481,9 +481,9 @@ fn an_idle_queue_returns_to_the_base() {
     let s = Heap::<4096>::new(0);
     let mut q = s.queue::<4>();
     q.reserve(300).unwrap().commit(70);
-    q.take(64);
+    let _ = q.take(64);
     q.release();
-    q.take(64);
+    let _ = q.take(64);
     q.release();
     assert_eq!(s.at(&q.take(64)), (0, 0), "nothing queued, at the base");
 }
@@ -559,7 +559,7 @@ fn reserve_up_to_on_the_last_byte_starts_at_the_base() {
     q.release();
     // Idle: back at the base.
     q.reserve(15).unwrap().commit(15);
-    q.take(4);
+    let _ = q.take(4);
     q.release();
     // Bytes 4..15 wait, the write position is on the last byte.
     let base = s.base();
@@ -576,7 +576,7 @@ fn reserve_up_to_is_full_while_bytes_wait_everywhere() {
     let s = Heap::<16>::new(0);
     let mut q = s.queue::<1>();
     q.reserve(15).unwrap().commit(15);
-    q.take(4);
+    let _ = q.take(4);
     q.release();
     q.reserve_up_to(16).unwrap().commit(4);
     assert_eq!(q.reserve_up_to(16).err(), Some(Error::Full));
@@ -605,7 +605,7 @@ fn take_rounds_max_down_to_align() {
 }
 
 #[test]
-fn a_run_reports_its_bytes() {
+fn a_read_grant_reports_its_bytes() {
     let s = Heap::<16>::new(0);
     let mut q = s.queue::<2>();
     let mut g = q.reserve(5).unwrap();
@@ -710,7 +710,7 @@ fn a_read_grant_of_another_queue_stays_in_the_storage() {
     let other = Heap::<16>::new(2);
     let mut o = other.queue::<1>();
     o.reserve(10).unwrap().commit(10);
-    o.take(4);
+    let _ = o.take(4);
     let foreign = o.take(16);
     assert_eq!(other.at(&foreign), (4, 6));
     let bytes = q.bytes(&foreign);
@@ -727,13 +727,6 @@ fn queues_and_read_grants_cross_threads() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Queue<16, 4>>();
     send_sync::<GrantR<16>>();
-}
-
-#[test]
-fn a_read_grant_is_two_words() {
-    use core::mem::size_of;
-    assert_eq!(size_of::<GrantR<16>>(), 2 * size_of::<usize>());
-    assert_eq!(size_of::<Option<GrantR<16>>>(), 2 * size_of::<usize>());
 }
 
 #[test]

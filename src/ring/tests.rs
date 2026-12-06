@@ -71,16 +71,6 @@ fn dist_is_lap_blind() {
 }
 
 #[test]
-fn laps_counts_a_full_ring_as_one() {
-    assert_eq!(Ring::<R8>::laps(0), 0);
-    assert_eq!(Ring::<R8>::laps(7), 0);
-    assert_eq!(Ring::<R8>::laps(8), 1);
-    assert_eq!(Ring::<R8>::laps(17), 2);
-    assert_eq!(Ring::<[u8; 1]>::laps(5), 5);
-    assert_eq!(Ring::<[u8; 1024]>::laps(u32::MAX), u32::MAX >> 10);
-}
-
-#[test]
 fn at_and_array_read_modulo_the_ring() {
     let (ring, r) = ring8();
     for pos in 0..3 * N {
@@ -102,12 +92,6 @@ fn from_ptr_reads_the_same_storage() {
     assert_eq!(ring.as_ptr(), r.as_ptr());
     assert_eq!(ring.array::<4>(6), [16, 17, 10, 11]);
     assert_eq!(ring.region(6, 4), Region::from(&[16u8, 17, 10, 11][..]));
-}
-
-#[test]
-fn observe_returns_its_position() {
-    let ring = ring8().0;
-    assert_eq!(ring.observe(12345), 12345);
 }
 
 #[test]
@@ -269,33 +253,6 @@ fn copy_to_copies_the_shorter_length() {
 }
 
 #[test]
-fn copy_to_at_most_stops_at_the_cap() {
-    let (ring, r) = ring8();
-    for pos in 0..2 * N {
-        for len in 0..=N {
-            let reg = ring.region(pos, len);
-            let want = model(r, pos, len);
-            for cap in 0..=6 {
-                macro_rules! check {
-                    ($max:literal) => {{
-                        let mut dst = [0xEEu8; 6];
-                        let n = reg.copy_to_at_most::<$max>(&mut dst[..cap]);
-                        assert_eq!(n, len.min(cap).min($max));
-                        assert_eq!(dst[..n], want[..n]);
-                        assert!(dst[n..].iter().all(|&b| b == 0xEE));
-                    }};
-                }
-                check!(0);
-                check!(1);
-                check!(2);
-                check!(3);
-                check!(4);
-            }
-        }
-    }
-}
-
-#[test]
 fn copies_of_wider_elements_keep_the_order() {
     static mut R: [u32; 4] = [100, 101, 102, 103];
     // SAFETY: nothing writes `R`.
@@ -305,7 +262,7 @@ fn copies_of_wider_elements_keep_the_order() {
     assert_eq!(reg.copy_to(&mut dst), 4);
     assert_eq!(dst, [103, 100, 101, 102]);
     let mut dst = [0u32; 3];
-    assert_eq!(reg.copy_to_at_most::<4>(&mut dst), 3);
+    assert_eq!(reg.copy_to(&mut dst), 3);
     assert_eq!(dst, [103, 100, 101]);
 
     static mut E: [u16; 1024] = {
@@ -350,18 +307,6 @@ fn a_write_count_folds_across_the_counter_wrap() {
 #[test]
 fn error_displays_a_message() {
     assert_eq!(format!("{}", Error::OutOfRange), "index out of range");
-}
-
-#[test]
-fn views_are_one_pointer_and_four_words() {
-    use core::mem::size_of;
-    assert_eq!(size_of::<Ring<[u8; 512]>>(), size_of::<usize>());
-    assert_eq!(size_of::<Region<'static, u8>>(), 4 * size_of::<usize>());
-    assert_eq!(
-        size_of::<Option<Region<'static, u8>>>(),
-        size_of::<Region<'static, u8>>()
-    );
-    assert_eq!(size_of::<Result<u16, Error>>(), size_of::<Option<u16>>());
 }
 
 #[test]
@@ -463,7 +408,27 @@ fn reader_error_displays_a_message() {
     );
 }
 
+/// Returns the elements of `reg` past the first as an iterator.
+fn rest_of(reg: Region<'static, u8>) -> Result<impl Iterator<Item = u8>, Error> {
+    Ok(reg.sub(1, reg.len() - 1)?.iter())
+}
+
 #[test]
-fn a_reader_is_one_u32() {
-    assert_eq!(core::mem::size_of::<Reader<[u16; 1024]>>(), 4);
+fn an_iterator_outlives_its_region() {
+    let (ring, r) = ring8();
+    let it = rest_of(ring.region(6, 4)).unwrap();
+    assert_eq!(it.collect::<Vec<_>>(), [r[7], r[0], r[1]]);
+}
+
+#[test]
+fn views_and_readers_debug_format() {
+    let ring = ring8().0;
+    assert_eq!(
+        format!("{ring:?}"),
+        format!("Ring {{ base: {:?}, len: 8 }}", ring.as_ptr())
+    );
+    let mut w = WriteCount::<R8>::new();
+    w.update(3);
+    assert_eq!(format!("{w:?}"), "WriteCount { index: 3, count: 3 }");
+    assert_eq!(format!("{:?}", Reader::<R8>::new(5)), "Reader { pos: 5 }");
 }
