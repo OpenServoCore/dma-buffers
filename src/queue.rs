@@ -6,18 +6,23 @@
 //! straight from the storage. A record never splits across the storage end,
 //! so every read grant is one DMA transfer.
 //!
-//! The storage is `'static`, because a DMA transfer can outlive any stack
-//! frame. [`Queue::new`] takes a `&'static mut [u8; N]`, such as one from
-//! `StaticCell` from the `static_cell` crate or `singleton!` from the
-//! `cortex-m` crate. [`Queue::from_ptr`]
-//! takes a pointer to a `static mut` and is `const`, so a queue can be the
-//! value of a `static`. The queue keeps a pointer to the storage. No method
-//! takes the storage as an argument.
+//! [`Queue::new`] takes a `&'static mut [u8; N]`. [`Queue::from_ptr`] takes
+//! a pointer to a `static mut` and is `const`, so a queue can be the value of
+//! a `static`. The queue keeps a pointer to the storage. No method takes the
+//! storage as an argument.
 //!
 //! One context owns the queue through `&mut`. The queue has no atomics and no
 //! critical sections. The caller supplies the facts that only the hardware
 //! knows. These are the size of one transfer (the `max` of [`Queue::take`])
 //! and the end of the transfers in flight ([`Queue::release`]).
+//!
+//! [`Queue::take`] is a compiler fence with `Release` ordering, so the
+//! writes of a record stay before the transfer that the caller starts after
+//! the call. [`Queue::release`] is a compiler fence with `Acquire` ordering,
+//! so later writes to the freed bytes stay after the caller's check that the
+//! transfers are done. The fences emit no instruction. A core with a data
+//! cache or out-of-order memory accesses, such as a Cortex-M7, also needs
+//! cache maintenance, a hardware barrier or both.
 //!
 //! The cycle has four steps:
 //!
@@ -58,6 +63,7 @@
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
+use core::sync::atomic::{Ordering, compiler_fence};
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +71,7 @@ mod tests;
 /// The reason a reservation fails.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum Error {
     /// The queue has no room for the reservation now. Room comes back after
     /// [`Queue::release`].
@@ -93,7 +100,16 @@ impl core::error::Error for Error {}
 ///
 /// `N` and `ALIGN` are powers of two, `N` is at least 2 and `ALIGN` is at
 /// most `N`. A wrong value fails the build at the first call of
-/// [`Queue::new`] or [`Queue::from_ptr`].
+/// [`Queue::new`] or [`Queue::from_ptr`]:
+///
+/// ```compile_fail,E0080
+/// use dma_buffers::queue::Queue;
+///
+/// static mut STORAGE: [u8; 64] = [0; 64];
+///
+/// // SAFETY: only this queue uses `STORAGE`.
+/// let _ = unsafe { Queue::<64, 3>::from_ptr(&raw mut STORAGE) };
+/// ```
 ///
 /// # Alignment
 ///
@@ -156,9 +172,7 @@ impl<const N: usize, const ALIGN: usize> Queue<N, ALIGN> {
 
     /// Returns an empty queue over `storage`.
     ///
-    /// The queue keeps `storage` for the rest of the program. A
-    /// `StaticCell` from the `static_cell` crate or `singleton!` from the
-    /// `cortex-m` crate gives a `&'static mut` to a `static`.
+    /// The queue keeps `storage` for the rest of the program.
     #[inline(always)]
     pub const fn new(storage: &'static mut [u8; N]) -> Self {
         // SAFETY: a `&'static mut` is valid for ever, and nothing else uses
@@ -326,6 +340,11 @@ impl<const N: usize, const ALIGN: usize> Queue<N, ALIGN> {
     /// to a multiple of `ALIGN`, so every full read grant keeps the next one
     /// aligned. The read grant is empty when no committed byte waits, or when `max`
     /// is below `ALIGN`.
+    ///
+    /// The call is a compiler fence with `Release` ordering. The writes of
+    /// every committed record stay before it, and thus before the transfer
+    /// that the caller starts after it.
+    #[must_use]
     #[inline(always)]
     pub fn take(&mut self, max: usize) -> GrantR<N> {
         let max = max & !(ALIGN - 1);
@@ -338,6 +357,7 @@ impl<const N: usize, const ALIGN: usize> Queue<N, ALIGN> {
             self.sent = self.tail;
         }
         self.pass_wrap();
+        compiler_fence(Ordering::Release);
         GrantR {
             // SAFETY: `offset < N`, inside the storage.
             ptr: unsafe { self.storage.add(offset) },
@@ -371,8 +391,13 @@ impl<const N: usize, const ALIGN: usize> Queue<N, ALIGN> {
     /// The caller calls it when the transfers of all read grants are done.
     /// It has no length, and the queue has no partial release. When nothing
     /// else waits, the queue starts again at the base.
+    ///
+    /// The call is a compiler fence with `Acquire` ordering. Every later
+    /// write to the freed bytes stays after it, and thus after the caller's
+    /// check that the transfers are done.
     #[inline(always)]
     pub fn release(&mut self) {
+        compiler_fence(Ordering::Acquire);
         self.head = self.sent;
         if self.head == self.tail {
             self.clear();
@@ -432,10 +457,10 @@ impl<const N: usize, const ALIGN: usize> DerefMut for GrantW<'_, N, ALIGN> {
 /// A read grant: contiguous committed bytes in the storage, from
 /// [`Queue::take`].
 ///
-/// A read grant holds only a pointer and a length. It is two words in size.
-/// It does not borrow the queue, so the CPU can reserve and commit more records while
-/// DMA reads the bytes. The bytes stay reserved until [`Queue::release`].
-/// [`Queue::bytes`] gives them as a slice.
+/// A read grant holds only a pointer and a length. It does not borrow the
+/// queue, so the CPU can reserve and commit more records while DMA reads the
+/// bytes. The bytes stay reserved until [`Queue::release`]. [`Queue::bytes`]
+/// gives them as a slice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct GrantR<const N: usize> {

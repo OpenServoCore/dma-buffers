@@ -119,7 +119,7 @@ The storage of a `Ring` or a `Queue` is `'static`, because a DMA transfer can ou
 
 ### Positions and the DMA write position
 
-A ring position is a wrapping integer, and its low bits are the index in the ring. Any width works, from a `u16` index to a running `u32` count. The caller reads the DMA write position from the hardware and passes it through `Ring::observe` or `WriteCount::update` at once. Each one includes a compiler fence, and the fence emits no instruction. The fence keeps the reads of the ring after the read of the position. `Ring::dist` gives the number of elements between two positions, modulo the ring length, so it cannot see a full lap.
+A ring position is a wrapping integer, and its low bits are the index in the ring. Any width works, from a `u16` index to a running `u32` count. The caller reads the DMA write position from the hardware and passes it through `Ring::observe` or `WriteCount::update` at once. Each one includes a compiler fence, and the fence emits no instruction. The fence keeps the reads of the ring after the read of the position. A compiler fence orders only what the compiler emits: a core with a data cache or out-of-order loads, such as a Cortex-M7, also needs cache maintenance, a hardware barrier or both. `Ring::dist` gives the number of elements between two positions, modulo the ring length, so it cannot see a full lap.
 
 A parser that keeps several positions in one ring, or one that does not track laps, keeps its own positions and reads through `Ring` alone. It passes the write position through `observe`.
 
@@ -130,7 +130,7 @@ The contract of `Ring::from_ptr` says that the DMA channel does not overwrite el
 `Reader` keeps the read position of a stream. The position is on the same running count as the `WriteCount`. One `WriteCount` can serve several readers. The reader is overrun when the unread count reaches the ring length. At that count the oldest unread element is the next element that DMA overwrites. `unread` and `take` then return `Err(reader::Error::Overrun)`. The caller recovers in one of two ways:
 
 - `skip_laps` drops whole laps and keeps the ring index. A frame boundary that a parser found in the ring stays valid.
-- `keep_newest` moves the reader to the newest elements, one fewer than the ring length.
+- `keep_newest` moves the reader to the newest elements, one fewer than the ring length. With that many unread, one more element written overruns the reader again, so the caller sizes the ring such that a read finishes before DMA laps it.
 
 `take` returns the unread elements as a `Region` and moves the reader past them. A parser that reads in place reads through `Ring::at`, `Ring::array` or `Ring::region_unchecked` at the reader position, `Reader::pos`. It calls `advance` when it has read a whole frame. A partial frame stays unread.
 
@@ -140,13 +140,13 @@ The contract of `Ring::from_ptr` says that the DMA channel does not overwrite el
 
 ### The queue cycle
 
-`reserve` gives a write grant, `GrantW`, and only `commit` queues its bytes. A dropped write grant queues nothing. `take` gives a read grant, `GrantR`, for the next contiguous committed bytes and counts them as in flight. A read grant holds only a pointer and a length and does not borrow the queue, so the CPU can queue more records while DMA reads the bytes. `Queue::bytes` gives the bytes of a read grant as a slice. It borrows the queue, so no write grant can exist while the slice does. `release` frees every byte that `take` gave out, so the caller calls it only when the transfers of all read grants are done. The queue has no partial release. A write grant holds at most `N - 1` bytes, and a record that does not fit before the storage end starts at the base.
+`reserve` gives a write grant, `GrantW`, and only `commit` queues its bytes. A dropped write grant queues nothing. `take` gives a read grant, `GrantR`, for the next contiguous committed bytes and counts them as in flight. A read grant holds only a pointer and a length and does not borrow the queue, so the CPU can queue more records while DMA reads the bytes. `Queue::bytes` gives the bytes of a read grant as a slice. It borrows the queue, so no write grant can exist while the slice does. `release` frees every byte that `take` gave out, so the caller calls it only when the transfers of all read grants are done. The queue has no partial release. `take` is a compiler fence with `Release` ordering, so the writes of a record stay before the transfer that starts after it. `release` is a compiler fence with `Acquire` ordering, so later writes to the freed bytes stay after the check that the transfers are done. As on the ring, the fences emit no instruction, and a core with a data cache or out-of-order memory accesses also needs cache maintenance or a hardware barrier. A write grant holds at most `N - 1` bytes, and a record that does not fit before the storage end starts at the base.
 
 `Queue<N, ALIGN>` starts every read grant at a multiple of `ALIGN`, counted from the start of the storage. The queue cannot align the storage itself, so the caller puts it in a wrapper such as `#[repr(align(4))]`.
 
 ### Checks at build time
 
-A ring length, and the `N` and `ALIGN` of a queue, must be powers of two, with `ALIGN` at most `N`. `Ring::array`, `Region::array_at` and `Region::copy_to_at_most` take at most 4 elements. A wrong value fails the build with a message that names the rule. The check runs when the code is compiled to a program or a test, so `cargo build` reports it and `cargo check` does not.
+A ring length, and the `N` and `ALIGN` of a queue, must be powers of two, with `ALIGN` at most `N`. `Ring::array` and `Region::array_at` take at most 4 elements. A wrong value fails the build with a message that names the rule. The check runs when the code is compiled to a program or a test, so `cargo build` reports it and `cargo check` does not.
 
 ## Further reading
 
@@ -168,7 +168,7 @@ cargo test
 cargo +nightly miri test
 ```
 
-Raising the minimum supported Rust version is a minor version change.
+Before 1.0, a change from 0.x to 0.(x+1) is a breaking change, and Cargo does not make it on its own. Raising the minimum supported Rust version takes such a change.
 
 ## License
 

@@ -11,6 +11,9 @@ keywords = ["dma", "ring-buffer", "bip-buffer", "no_std", "embedded"]
 categories = ["embedded", "no-std", "data-structures"]
 include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 defmt = { version = "1", optional = true }
 

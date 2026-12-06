@@ -12,12 +12,9 @@
 //! them. The head ends at the end of the sequence or of the ring, and the tail holds the rest
 //! from the start of the ring.
 //!
-//! The storage of a ring is `'static`, because a DMA transfer can outlive any
-//! stack frame. It is usually a `static mut` array. A `StaticCell` from the
-//! `static_cell` crate or `singleton!` from the `cortex-m` crate also gives
-//! `'static` storage. [`Ring::from_ptr`] is the only way to make a view. It
-//! is `unsafe`, because the DMA channel writes the storage and the compiler
-//! does not see those writes.
+//! [`Ring::from_ptr`] makes a view of `'static` storage. It is `unsafe`,
+//! because the DMA channel writes the storage and the compiler does not see
+//! those writes.
 //!
 //! [`WriteCount`] keeps a running count of the elements that DMA has written.
 //! [`Reader`] keeps the running position of a reader that reads the ring as a
@@ -29,11 +26,11 @@
 //! caller supplies the DMA write position. A ring length that is not a power
 //! of two fails the build:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0080
 //! use dma_buffers::ring::Ring;
 //!
 //! static mut R: [u8; 3] = [0; 3];
-//! let _ = unsafe { Ring::from_ptr(&raw const R) }.array::<2>(0);
+//! let _ = unsafe { Ring::from_ptr(&raw const R) }.at(0);
 //! ```
 
 use core::fmt;
@@ -43,6 +40,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
 
 pub mod reader;
+pub use reader::Reader;
 #[cfg(test)]
 mod tests;
 
@@ -96,6 +94,7 @@ fn cold_path() {}
 /// The error of a [`Region`] read that does not fit in the region.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum Error {
     /// The index or the range is past the end of the region.
     OutOfRange,
@@ -113,8 +112,8 @@ impl core::error::Error for Error {}
 
 /// A read view of a ring of type `A`.
 ///
-/// The view is one pointer in size. It does not own the storage. The storage
-/// is `'static`. [`Ring::from_ptr`] makes the view.
+/// The view does not own the storage. The storage is `'static`.
+/// [`Ring::from_ptr`] makes the view.
 pub struct Ring<A: RingArray> {
     base: NonNull<A::Item>,
     _a: PhantomData<&'static A>,
@@ -129,6 +128,15 @@ impl<A: RingArray> Clone for Ring<A> {
 
 impl<A: RingArray> Copy for Ring<A> {}
 
+impl<A: RingArray> fmt::Debug for Ring<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ring")
+            .field("base", &self.base)
+            .field("len", &A::LEN)
+            .finish()
+    }
+}
+
 // SAFETY: the view only reads, as `&A` does. The `from_ptr` contract covers
 // the writes of the DMA channel.
 unsafe impl<A: RingArray> Send for Ring<A> where A::Item: Sync {}
@@ -142,13 +150,6 @@ impl<A: RingArray> Ring<A> {
     /// as `&raw const`. The function is `const`, so a view can be the value of
     /// a `static`.
     ///
-    /// There is no safe constructor from a `&'static A`. Such a reference
-    /// accepts an immutable `static`. The compiler can put an immutable
-    /// `static` in flash or replace each read of it with the initial value,
-    /// because it assumes the bytes never change. Storage that DMA writes is a
-    /// `static mut` or is inside an `UnsafeCell`, and the caller states the
-    /// contract below for it.
-    ///
     /// # Safety
     ///
     /// - `storage` is not null, is aligned, and is valid for reads of `A`
@@ -157,9 +158,14 @@ impl<A: RingArray> Ring<A> {
     ///   compiler may assume never changes.
     /// - No Rust reference writes `storage` while the view, a copy of it or
     ///   a region made from it is in use.
-    /// - The DMA channel does not write an element while a read of that
-    ///   element is in progress, or while a slice from [`Region::segments`] or
-    ///   [`Region::as_slice`] that covers the element exists.
+    /// - The DMA channel does not write an element while the CPU reads it.
+    ///   The CPU reads an element during a call of [`Ring::at`],
+    ///   [`Ring::array`] or any [`Region`] method that reads elements, such
+    ///   as [`Region::get`], [`Region::copy_to`],
+    ///   [`Region::copy_to_uninit`], `==` and `Debug`. It also reads the
+    ///   element for as long as a slice from [`Region::segments`] or
+    ///   [`Region::as_slice`] covers it, or an iterator from [`Region::iter`]
+    ///   does. The iterator holds the segment slices until it is dropped.
     /// - Every value the DMA channel writes is a valid `A::Item`. All
     ///   integer types meet this rule.
     #[inline(always)]
@@ -177,7 +183,9 @@ impl<A: RingArray> Ring<A> {
     ///
     /// The caller passes the DMA write position through this function just
     /// after it reads the position from the hardware. The function is a
-    /// compiler fence with `Acquire` ordering. It emits no instruction.
+    /// compiler fence with `Acquire` ordering. It emits no instruction. A core
+    /// with a data cache or out-of-order loads, such as a Cortex-M7, also
+    /// needs cache maintenance, a hardware barrier or both.
     #[inline(always)]
     pub fn observe(self, pos: usize) -> usize {
         compiler_fence(Ordering::Acquire);
@@ -199,15 +207,6 @@ impl<A: RingArray> Ring<A> {
         to.wrapping_sub(from) & A::MASK
     }
 
-    /// Returns the number of full laps in `unread` elements, `unread / LEN`.
-    ///
-    /// A reader with one full ring or more unread has lost its oldest
-    /// elements.
-    #[inline(always)]
-    pub fn laps(unread: u32) -> u32 {
-        unread.checked_shr(A::LEN.trailing_zeros()).unwrap_or(0)
-    }
-
     /// Returns the element at `pos`, with one masked load.
     #[inline(always)]
     pub fn at(self, pos: usize) -> A::Item {
@@ -219,7 +218,7 @@ impl<A: RingArray> Ring<A> {
     ///
     /// `K` is at most 4. A larger `K` fails the build:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0080
     /// use dma_buffers::ring::Ring;
     ///
     /// static mut R: [u8; 8] = [0; 8];
@@ -339,154 +338,18 @@ impl<A: RingArray> Default for WriteCount<A> {
     }
 }
 
-/// The read position of one reader of a ring of type `A`.
-///
-/// The position is a running `u32` count of the elements read. It is on the
-/// same count as a [`WriteCount`] and wraps the same way. The reader keeps no
-/// view, no write count and no fence. Each method that needs the write count
-/// takes it as `written`, so one write count serves several readers. The
-/// caller gets `written` from [`WriteCount::update`], or from an `Acquire`
-/// load when a CPU writer keeps the count. Each one includes the fence.
-///
-/// The reader is one full ring or more behind the writer when
-/// `written - pos >= LEN`. At exactly `LEN`, the oldest unread element is the
-/// next element that the writer overwrites. The contract of
-/// [`Ring::from_ptr`] does not allow a read of an element while the writer
-/// writes it. [`unread`](Reader::unread) and [`take`](Reader::take) then
-/// return [`reader::Error::Overrun`]. The caller recovers with one of two
-/// methods:
-///
-/// - [`skip_laps`](Reader::skip_laps) drops whole laps and keeps the ring
-///   index. A frame boundary that the reader found in the ring stays valid.
-/// - [`keep_newest`](Reader::keep_newest) moves the reader to the newest
-///   `LEN - 1` elements.
-///
-/// The ring length is at most `2^31`. A larger ring fails the build.
-pub struct Reader<A: RingArray> {
-    pos: u32,
-    _a: PhantomData<fn(A)>,
-}
-
-impl<A: RingArray> Reader<A> {
-    const SHIFT: u32 = {
-        let _ = A::MASK;
-        assert!(
-            A::LEN as u64 <= 1 << 31,
-            "a ring that a Reader reads holds at most 2^31 elements"
-        );
-        A::LEN.trailing_zeros()
-    };
-
-    /// Returns a reader at position `pos`.
-    pub const fn new(pos: u32) -> Self {
-        let _ = Self::SHIFT;
-        Self {
-            pos,
-            _a: PhantomData,
-        }
-    }
-
-    /// Returns the position of the next element to read.
-    #[inline(always)]
-    pub fn pos(&self) -> u32 {
-        self.pos
-    }
-
-    /// Moves the reader to `pos`, forward or back.
-    #[inline(always)]
-    pub fn set_pos(&mut self, pos: u32) {
-        self.pos = pos;
-    }
-
-    /// Moves the reader `n` elements forward.
-    ///
-    /// A parser that reads in place through [`Ring::at`], [`Ring::array`] or
-    /// [`Ring::region_unchecked`] at [`pos`](Reader::pos) calls `advance`
-    /// when it has read a whole frame. A partial frame stays unread.
-    #[inline(always)]
-    pub fn advance(&mut self, n: u32) {
-        self.pos = self.pos.wrapping_add(n);
-    }
-
-    /// Returns the number of unread elements up to `written`. The reader
-    /// does not move.
-    ///
-    /// The result is below the ring length. The method sees an overrun only
-    /// when the write count is correct. A write count that misses a lap (see
-    /// [`WriteCount`]) hides the overrun.
-    ///
-    /// # Errors
-    ///
-    /// [`reader::Error::Overrun`] when the reader is one full ring or more
-    /// behind `written`.
-    #[inline(always)]
-    pub fn unread(&self, written: u32) -> Result<u32, reader::Error> {
-        let n = written.wrapping_sub(self.pos);
-        if n >> Self::SHIFT == 0 {
-            Ok(n)
-        } else {
-            cold_path();
-            Err(reader::Error::Overrun)
-        }
-    }
-
-    /// Drops the whole laps that the reader is behind `written` and returns
-    /// their number.
-    ///
-    /// The reader keeps its ring index. After the call, fewer than `LEN`
-    /// elements are unread. The method returns 0 and does not move the
-    /// reader when it is less than one full ring behind.
-    #[inline(always)]
-    pub fn skip_laps(&mut self, written: u32) -> u32 {
-        let n = written.wrapping_sub(self.pos);
-        self.pos = self.pos.wrapping_add(n & !(A::MASK as u32));
-        n >> Self::SHIFT
-    }
-
-    /// On an overrun, moves the reader to the oldest of the newest `LEN - 1`
-    /// elements up to `written` and returns the number of elements dropped.
-    ///
-    /// The method returns 0 and does not move the reader when it is less
-    /// than one full ring behind.
-    #[inline(always)]
-    pub fn keep_newest(&mut self, written: u32) -> u32 {
-        let n = written.wrapping_sub(self.pos);
-        if n >> Self::SHIFT == 0 {
-            0
-        } else {
-            cold_path();
-            self.pos = written.wrapping_sub(A::MASK as u32);
-            n - A::MASK as u32
-        }
-    }
-
-    /// Returns at most `max` unread elements up to `written` as a region of
-    /// `ring`, and moves the reader past them.
-    ///
-    /// # Errors
-    ///
-    /// [`reader::Error::Overrun`] when the reader is one full ring or more
-    /// behind `written`. The reader does not move.
-    #[inline(always)]
-    pub fn take(
-        &mut self,
-        ring: Ring<A>,
-        written: u32,
-        max: usize,
-    ) -> Result<Region<'static, A::Item>, reader::Error> {
-        let n = self.unread(written)? as usize;
-        let n = if max < n { max } else { n };
-        // SAFETY: `unread` gives a count below the ring length.
-        let r = unsafe { ring.region_unchecked(self.pos as usize, n) };
-        self.pos = self.pos.wrapping_add(n as u32);
-        Ok(r)
+impl<A: RingArray> fmt::Debug for WriteCount<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteCount")
+            .field("index", &self.index)
+            .field("count", &self.count)
+            .finish()
     }
 }
 
 /// A sequence of elements in a ring or in a slice.
 ///
-/// A region is the storage, a position and a length. It is four words in
-/// size, and `Option<Region>` has the same size. A region of a ring is a
+/// A region is the storage, a position and a length. A region of a ring is a
 /// `Region<'static, T>` and can wrap the end of the ring. A region made from
 /// a slice borrows the slice and never wraps.
 ///
@@ -570,7 +433,14 @@ impl<'a, T: Copy> Region<'a, T> {
 
     /// Returns the `K` elements from `i`, with one length compare.
     ///
-    /// `K` is at most 4. A larger `K` fails the build.
+    /// `K` is at most 4. A larger `K` fails the build:
+    ///
+    /// ```compile_fail,E0080
+    /// use dma_buffers::ring::Region;
+    ///
+    /// let bytes = [0u8; 8];
+    /// let _ = Region::from(&bytes[..]).array_at::<5>(0);
+    /// ```
     ///
     /// # Errors
     ///
@@ -608,7 +478,7 @@ impl<'a, T: Copy> Region<'a, T> {
     /// The head starts at the region's index in the storage and ends at the
     /// end of the region or of the ring, whichever comes first. The tail
     /// holds the rest from the start of the ring. It is empty unless the
-    /// region wraps. The code is laid out for the case with no wrap.
+    /// region wraps.
     #[inline(always)]
     pub fn segments(&self) -> (&'a [T], &'a [T]) {
         let at = self.pos & self.mask;
@@ -640,8 +510,10 @@ impl<'a, T: Copy> Region<'a, T> {
     }
 
     /// Returns an iterator over the elements in order.
+    ///
+    /// The iterator borrows the storage, not the region.
     #[inline(always)]
-    pub fn iter(&self) -> impl Iterator<Item = T> + 'a {
+    pub fn iter(&self) -> impl Iterator<Item = T> + use<'a, T> {
         let (head, tail) = self.segments();
         head.iter().chain(tail).copied()
     }
@@ -649,9 +521,7 @@ impl<'a, T: Copy> Region<'a, T> {
     /// Copies the first `min(len, dst.len())` elements into `dst` and returns
     /// that count.
     ///
-    /// Each piece of 0 to 3 elements is copied inline, with no call. A larger
-    /// piece is copied with `core::ptr::copy_nonoverlapping`. The elements of
-    /// `dst` past the count keep their values.
+    /// The elements of `dst` past the count keep their values.
     #[must_use]
     #[inline(always)]
     pub fn copy_to(&self, dst: &mut [T]) -> usize {
@@ -669,8 +539,7 @@ impl<'a, T: Copy> Region<'a, T> {
     /// Copies the first `min(len, dst.len())` elements into `dst` and returns
     /// them as an initialized slice.
     ///
-    /// It copies the same way as [`copy_to`](Region::copy_to). The elements of
-    /// `dst` past the count keep their state.
+    /// The elements of `dst` past the count keep their state.
     #[inline(always)]
     pub fn copy_to_uninit<'d>(&self, dst: &'d mut [MaybeUninit<T>]) -> &'d mut [T] {
         let n = if dst.len() < self.len {
@@ -686,47 +555,6 @@ impl<'a, T: Copy> Region<'a, T> {
             self.copy_prefix(d, n);
             core::slice::from_raw_parts_mut(d, n)
         }
-    }
-
-    /// Copies the first `min(len, dst.len(), MAX)` elements into `dst` and
-    /// returns that count.
-    ///
-    /// Each element is copied with one masked load and one store, with no
-    /// loop and no call. `MAX` is at most 4. A larger `MAX` fails the build.
-    /// The elements of `dst` past the count keep their values.
-    #[inline(always)]
-    pub fn copy_to_at_most<const MAX: usize>(&self, dst: &mut [T]) -> usize {
-        let () = Cap::<MAX>::OK;
-        let n = if dst.len() < self.len {
-            dst.len()
-        } else {
-            self.len
-        };
-        let n = if n < MAX { n } else { MAX };
-        let d = dst.as_mut_ptr();
-        // SAFETY: each store is at an index below `n <= dst.len()`, and each
-        // load at an index below `n <= len`. The chain is written out
-        // because a loop with the constant bound `MAX` stays a loop at
-        // opt-level "s".
-        unsafe {
-            if n == 0 {
-                return 0;
-            }
-            *d = self.load(0);
-            if MAX == 1 || n == 1 {
-                return n;
-            }
-            *d.add(1) = self.load(1);
-            if MAX == 2 || n == 2 {
-                return n;
-            }
-            *d.add(2) = self.load(2);
-            if MAX == 3 || n == 3 {
-                return n;
-            }
-            *d.add(3) = self.load(3);
-        }
-        n
     }
 
     /// Copies the first `n` elements to `dst`.
