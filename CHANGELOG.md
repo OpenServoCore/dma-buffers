@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-05
 
 - `ring`: a read view of a ring buffer that DMA writes and the CPU reads. The ring length is a power of two, checked
   at build time. `Region` reads a sequence of elements that may wrap the ring end, field by field or as a head and a tail
