@@ -166,6 +166,10 @@ impl<A: RingArray> Ring<A> {
     ///   element for as long as a slice from [`Region::segments`] or
     ///   [`Region::as_slice`] covers it, or an iterator from [`Region::iter`]
     ///   does. The iterator holds the segment slices until it is dropped.
+    ///   A call that reads elements may meet a write when the caller reads
+    ///   the write count after the call and discards the call's result once
+    ///   that count shows an overrun. This holds for a call only, never for
+    ///   a slice or an iterator that the caller keeps.
     /// - Every value the DMA channel writes is a valid `A::Item`. All
     ///   integer types meet this rule.
     #[inline(always)]

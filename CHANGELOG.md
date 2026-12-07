@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `Ring::from_ptr`: the rule on DMA writes during a CPU read allows a read call that meets a write when the caller checks the write count after the call and discards the result on an overrun. A kept slice or iterator still may not meet a write.
+
 ## 0.1.0 - 2026-12-05
 
 - `ring`: a read view of a ring buffer that DMA writes and the CPU reads. The ring length is a power of two, checked
